@@ -75,6 +75,14 @@ const fromBase64Json = (text: string): unknown => JSON.parse(Buffer.from(text, "
  * x402 facilitator is timing out (bounty #214). POST, read the 402 challenge, sign its message, retry
  * with X-PAYMENT, read the receipt from X-PAYMENT-RESPONSE.
  */
+/** Old YAML miner ids the node has retired, mapped to the registration ids it named (learned at run time). */
+const retiredIds = new Map<string, string>([
+  // Retired on 2026-12-02 (node answer retired_miner_id): YAML id -> registration id.
+  ["7310042", "6022"], // Pecos
+  ["4283", "5291"], // Gauge
+  ["76001", "4330"], // weather verify
+]);
+
 export function createEngineTransport(
   signer: EscrowSigner,
   http: Fetch = fetch,
@@ -84,7 +92,10 @@ export function createEngineTransport(
   return {
     kind: "engine",
     async ask(request) {
-      const url = `${base}/engine/v1/ask/${encodeURIComponent(request.minerId)}`;
+      // Since 2026-12-02 the node names miners by their on-chain registration id; an old YAML id answers
+      // 400 retired_miner_id with the registration id to use. Follow it once, keeping the configured id as the label.
+      const target = retiredIds.get(request.minerId) ?? request.minerId;
+      const url = `${base}/engine/v1/ask/${encodeURIComponent(target)}`;
       const body = JSON.stringify(
         request.native
           ? { method: request.native.method, endpoint: request.native.endpoint, payload: request.native.payload }
@@ -94,6 +105,13 @@ export function createEngineTransport(
         http(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body, signal: AbortSignal.timeout(65_000) });
 
       const first = await send({});
+      if (first.status === 400 && target === request.minerId) {
+        const err = (await first.clone().json().catch(() => null)) as { error?: string; registration_id?: string } | null;
+        if (err?.error === "retired_miner_id" && err.registration_id) {
+          retiredIds.set(request.minerId, String(err.registration_id));
+          return this.ask(request);
+        }
+      }
       if (first.status !== 402) throw new TransportError(`expected a 402 challenge, got ${first.status}`, first.status);
       const header = first.headers.get("payment-required");
       if (!header) throw new TransportError("402 without a Payment-Required header", 402);
@@ -224,7 +242,7 @@ export function createAnjomanTransport(
       // `question` field, and insisting on "exactly these parameters" made the agent stop with "question not provided".
       const message =
         `${QUESTION[request.intent] ? QUESTION[request.intent]!(call) : `Answer Telegraph intent ${request.intent} for ${JSON.stringify(call)}.`} ` +
-        `Use Telegraph intent ${request.intent} and buy the answer from miner ${request.minerId}; these are the intent parameters: ${JSON.stringify(call)}. ` +
+        `Use Telegraph intent ${request.intent} and buy the answer from miner ${retiredIds.get(request.minerId) ?? request.minerId}; these are the intent parameters: ${JSON.stringify(call)}. ` +
         `If the miner needs a plain-language question, ask it this question. ` +
         `Reply with only the miner's answer fields as one JSON object, no commentary.`;
       // Stream mode: Anjoman sends the job id as an early `job` event, so Ballast never holds a long request
